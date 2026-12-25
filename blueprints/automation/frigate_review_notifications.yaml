@@ -171,7 +171,7 @@ triggers:
   - id: review
     trigger: mqtt
     topic: frigate/reviews
-    payload: !input camera
+    payload: "changed"
     value_template: >-
       {% set a = value_json.get('after') or {} %}
       {% set b = value_json.get('before') or {} %}
@@ -183,7 +183,7 @@ triggers:
          or b_data.get('sub_labels') != a_data.get('sub_labels')
          or b_data.get('zones') != a_data.get('zones')
          or (not b_data.get('detections') and a_data.get('detections')) %}
-      {{ ('camera.' ~ a.get('camera', '')) if changed else '' }}
+      {{ 'changed' if changed else 'noop' }}
 
   - id: mute
     trigger: event
@@ -221,7 +221,17 @@ variables:
   before: "{{ payload.get('before') or {} }}"
   after_data: "{{ after.get('data') or {} }}"
   before_data: "{{ before.get('data') or {} }}"
-  frigate_camera: "{{ after.get('camera') or state_attr(camera_entity, 'camera_name') or camera_slug }}"
+  raw_event_camera: "{{ (after.get('camera') or before.get('camera') or '') | string }}"
+  expected_frigate_camera: "{{ (state_attr(camera_entity, 'camera_name') or '') | string }}"
+  camera_matches: >-
+    {{ (raw_event_camera | length > 0) and (
+         (expected_frigate_camera | length > 0 and (
+           raw_event_camera == expected_frigate_camera
+           or (raw_event_camera | slugify) == (expected_frigate_camera | slugify)
+         ))
+         or (expected_frigate_camera | length == 0 and (raw_event_camera | slugify) == camera_slug)
+       ) }}
+  frigate_camera: "{{ raw_event_camera or expected_frigate_camera or camera_slug }}"
 
   review_id: "{{ after.get('id') or before.get('id') or camera_slug }}"
   # Frigate's ReviewSegment builds `detections` from a Python `set`; sort so [0] is earliest and [-1] is latest
@@ -302,7 +312,7 @@ conditions:
           - condition: trigger
             id: review
           - condition: template
-            value_template: "{{ not anyone_home and (after_matches or (is_ended and before_matches)) }}"
+            value_template: "{{ camera_matches and not anyone_home and (after_matches or (is_ended and before_matches)) }}"
           - condition: and
             conditions: !input custom_conditions
 
@@ -313,10 +323,14 @@ actions:
         value_template: "{{ trigger.platform is not defined or trigger.platform is none }}"
     then:
       - variables:
+          test_cam_img_entity: "{{ 'image.' ~ (((expected_frigate_camera or camera_slug) ~ '_person') | slugify) }}"
+          test_slug_img_entity: "{{ 'image.' ~ camera_slug ~ '_person' }}"
           test_image_url: >-
-            {{ state_attr('image.' ~ camera_slug ~ '_person', 'entity_picture')
-               if (states('image.' ~ camera_slug ~ '_person') not in ['unknown', 'unavailable'])
-               else (state_attr(camera_entity, 'entity_picture') or ('/api/camera_proxy/' ~ camera_entity)) }}
+            {{ state_attr(test_cam_img_entity, 'entity_picture')
+               if (states(test_cam_img_entity) not in ['unknown', 'unavailable'])
+               else (state_attr(test_slug_img_entity, 'entity_picture')
+                     if (states(test_slug_img_entity) not in ['unknown', 'unavailable'])
+                     else (state_attr(camera_entity, 'entity_picture') or ('/api/camera_proxy/' ~ camera_entity))) }}
       - action: "{{ notify_action }}"
         data:
           title: "🧪 Test Alert • {{ camera_name }}"
@@ -351,85 +365,175 @@ actions:
       - condition: trigger
         id: review
     then:
-      # Brief settle on first alert so Frigate's MQTT snapshot lands in HA's RAM (image.<cam>_<obj>)
+      - variables:
+          muted_during_run: false
+          active_payload: "{{ payload }}"
+
+      # Event-driven 500ms first-alert settle: lets Frigate's MQTT RAM snapshot land while
+      # coalescing rapid follow-up `update`/`end` payloads and honoring immediate `Mute` taps.
       - if:
           - condition: template
             value_template: "{{ is_first_alert }}"
         then:
-          - delay:
-              milliseconds: 500
-
-      - if:
-          - condition: template
-            value_template: "{{ is_ended and use_gif }}"
-        then:
-          - delay:
-              seconds: 3
+          - repeat:
+              sequence:
+                - wait_for_trigger:
+                    - id: mute_tap
+                      trigger: event
+                      event_type: mobile_app_notification_action
+                      event_data:
+                        action: "{{ mute_action }}"
+                    - id: review_coalesce
+                      trigger: mqtt
+                      topic: frigate/reviews
+                      payload: "{{ 'cam_' ~ ((expected_frigate_camera or camera_slug) | slugify) }}"
+                      value_template: >-
+                        {% set a = value_json.get('after') or {} %}
+                        {% set b = value_json.get('before') or {} %}
+                        {% set a_data = a.get('data') or {} %}
+                        {% set b_data = b.get('data') or {} %}
+                        {% set changed = value_json.get('type') in ['new', 'end']
+                           or b.get('severity') != a.get('severity')
+                           or b_data.get('objects') != a_data.get('objects')
+                           or b_data.get('sub_labels') != a_data.get('sub_labels')
+                           or b_data.get('zones') != a_data.get('zones')
+                           or (not b_data.get('detections') and a_data.get('detections')) %}
+                        {{ ('cam_' ~ ((a.get('camera') or b.get('camera') or '') | slugify)) if changed else 'noop' }}
+                  timeout:
+                    milliseconds: "{{ 500 if repeat.index == 1 else 150 }}"
+                  continue_on_timeout: true
+                - variables:
+                    muted_during_run: "{{ muted_during_run or (wait.trigger is not none and wait.trigger.id == 'mute_tap') }}"
+                    active_payload: >-
+                      {{ wait.trigger.payload_json
+                         if (wait.trigger is not none and wait.trigger.id == 'review_coalesce' and wait.trigger.payload_json is defined)
+                         else active_payload }}
+              until:
+                - condition: template
+                  value_template: >-
+                    {{ muted_during_run
+                       or wait.trigger is none
+                       or active_payload.get('type') == 'end'
+                       or repeat.index >= 4 }}
 
       - variables:
-          cam_img_entity: "{{ 'image.' ~ frigate_camera ~ '_' ~ primary_obj }}"
-          slug_img_entity: "{{ 'image.' ~ camera_slug ~ '_' ~ primary_obj }}"
-          mqtt_snapshot_url: >-
-            {{ state_attr(cam_img_entity, 'entity_picture')
-               if (states(cam_img_entity) not in ['unknown', 'unavailable'])
-               else (state_attr(slug_img_entity, 'entity_picture')
-                     if (states(slug_img_entity) not in ['unknown', 'unavailable'])
-                     else '') }}
-          image_url: >-
-            {{ gif_url if (is_ended and use_gif)
-               else (mqtt_snapshot_url if mqtt_snapshot_url else fallback_snapshot_url) }}
+          eff_ev_type: "{{ active_payload.get('type', ev_type) }}"
+          eff_is_ended: "{{ eff_ev_type == 'end' }}"
+          eff_after: "{{ active_payload.get('after') or after }}"
+          eff_before: "{{ active_payload.get('before') or before }}"
+          eff_after_data: "{{ eff_after.get('data') or after_data }}"
+          eff_before_data: "{{ eff_before.get('data') or before_data }}"
+          eff_frigate_camera: "{{ eff_after.get('camera') or frigate_camera }}"
+          eff_review_id: "{{ eff_after.get('id') or eff_before.get('id') or review_id }}"
+          eff_detections: "{{ (eff_after_data.get('detections') or eff_before_data.get('detections') or detections) | sort }}"
+          eff_first_det_id: "{{ eff_detections[0] if eff_detections else '' }}"
+          eff_latest_det_id: "{{ eff_detections[-1] if eff_detections else '' }}"
+          eff_objects: "{{ (eff_after_data.get('objects') or (eff_before_data.get('objects') if eff_is_ended else []) or []) | map('replace', '-verified', '') | unique | list }}"
+          eff_sub_labels: "{{ (eff_after_data.get('sub_labels') or (eff_before_data.get('sub_labels') if eff_is_ended else []) or []) | unique | list }}"
+          eff_zones: "{{ eff_after_data.get('zones') or (eff_before_data.get('zones') if eff_is_ended else []) or [] }}"
+          eff_objects_text: "{{ eff_objects | map('replace', '_', ' ') | map('title') | join(', ') }}"
+          eff_notif_title: "{{ eff_objects_text }}{{ ' (' ~ (eff_sub_labels | join(', ')) ~ ')' if eff_sub_labels else '' }} • {{ camera_name }}"
+          eff_notif_message: >-
+            Detected {{ eff_objects_text | lower }}{{ ' in ' ~ (eff_zones | map('replace', '_', ' ') | map('title') | join(', ')) if eff_zones else '' }}{{ ' (clip ready)' if eff_is_ended else '' }}.
+          eff_notif_icon: "{{ 'mdi:account-alert' if 'person' in eff_objects else (icon_map.get(eff_objects[0], 'mdi:paw') if eff_objects else 'mdi:cctv') }}"
+          eff_notif_color: "{{ '#EF4444' if 'person' in eff_objects else ('#F59E0B' if 'package' in eff_objects else '#10B981') }}"
+          eff_has_direct_clip: "{{ (clean_base | length > 0) and (eff_first_det_id | length > 0) }}"
+          eff_clip_path: "{{ frigate_api ~ '/notifications/' ~ eff_first_det_id ~ '/clip.mp4' }}"
+          eff_clip_action_title: "{{ 'Play Clip' if eff_has_direct_clip else 'Frigate / Clips' }}"
+          eff_clip_url: "{{ (clean_base ~ eff_clip_path) if eff_has_direct_clip else clips_browser_url }}"
+          eff_notif_tag: "{{ ('frigate_' ~ camera_slug) if replace_existing else ('frigate_' ~ eff_review_id) }}"
+          eff_primary_obj: "{{ eff_objects[0] if eff_objects else 'person' }}"
+          fallback_snapshot_url: "{{ frigate_api }}/snapshot/{{ eff_latest_det_id }}?bbox=1"
+          gif_url: "{{ frigate_api }}/notifications/{{ eff_review_id }}/review_preview.gif"
 
-      - action: "{{ notify_action }}"
-        data:
-          title: "{{ notif_title }}"
-          message: "{{ notif_message }}"
-          data:
-            tag: "{{ notif_tag }}"
-            channel: "Frigate: {{ camera_name }}"
-            group: "{{ notif_group }}"
-            importance: "{{ 'high' if is_first_alert else 'default' }}"
-            priority: "{{ 'high' if is_first_alert else 'normal' }}"
-            ttl: 0
-            alert_once: "{{ not is_first_alert }}"
-            notification_icon: "{{ notif_icon }}"
-            color: "{{ notif_color }}"
-            clickAction: "{{ clip_url if is_ended else live_url }}"
-            url: "{{ clip_url if is_ended else live_url }}"
-            image: "{{ image_url }}"
-            attachment:
-              url: "{{ image_url }}"
-            push:
-              sound: "{{ 'default' if is_first_alert else 'none' }}"
-              interruption-level: "{{ 'time-sensitive' if is_first_alert else 'passive' }}"
-            actions:
-              - action: URI
-                title: "{{ clip_action_title if is_ended else 'Live Camera' }}"
-                uri: "{{ clip_url if is_ended else live_url }}"
-              - action: URI
-                title: "{{ 'Live Camera' if is_ended else clip_action_title }}"
-                uri: "{{ live_url if is_ended else clip_url }}"
-              - action: "{{ mute_action }}"
-                title: "Mute {{ mute_minutes | int }}m"
-                destructive: true
-
-      # Post-review cooldown (still listens for Mute taps during the cooldown window)
+      # Event-driven 3s GIF settle: listens for `Mute` taps instead of blocking blindly
       - if:
           - condition: template
-            value_template: "{{ is_ended and (cooldown_secs | int) > 0 }}"
+            value_template: "{{ not muted_during_run and eff_is_ended and use_gif }}"
         then:
           - wait_for_trigger:
-              - trigger: event
+              - id: mute_tap
+                trigger: event
                 event_type: mobile_app_notification_action
                 event_data:
                   action: "{{ mute_action }}"
             timeout:
-              seconds: "{{ cooldown_secs | int }}"
+              seconds: 3
             continue_on_timeout: true
+          - variables:
+              muted_during_run: "{{ muted_during_run or (wait.trigger is not none and wait.trigger.id == 'mute_tap') }}"
 
-  # 2. Handle camera Mute (triggered directly OR tapped during post-review cooldown)
+      - if:
+          - condition: template
+            value_template: "{{ not muted_during_run }}"
+        then:
+          - variables:
+              cam_img_entity: "{{ 'image.' ~ ((eff_frigate_camera ~ '_' ~ eff_primary_obj) | slugify) }}"
+              slug_img_entity: "{{ 'image.' ~ ((camera_slug ~ '_' ~ eff_primary_obj) | slugify) }}"
+              mqtt_snapshot_url: >-
+                {{ state_attr(cam_img_entity, 'entity_picture')
+                   if (states(cam_img_entity) not in ['unknown', 'unavailable'])
+                   else (state_attr(slug_img_entity, 'entity_picture')
+                         if (states(slug_img_entity) not in ['unknown', 'unavailable'])
+                         else '') }}
+              image_url: >-
+                {{ gif_url if (eff_is_ended and use_gif)
+                   else (mqtt_snapshot_url if mqtt_snapshot_url else fallback_snapshot_url) }}
+
+          - action: "{{ notify_action }}"
+            data:
+              title: "{{ eff_notif_title }}"
+              message: "{{ eff_notif_message }}"
+              data:
+                tag: "{{ eff_notif_tag }}"
+                channel: "Frigate: {{ camera_name }}"
+                group: "{{ notif_group }}"
+                importance: "{{ 'high' if is_first_alert else 'default' }}"
+                priority: "{{ 'high' if is_first_alert else 'normal' }}"
+                ttl: 0
+                alert_once: "{{ not is_first_alert }}"
+                notification_icon: "{{ eff_notif_icon }}"
+                color: "{{ eff_notif_color }}"
+                clickAction: "{{ eff_clip_url if eff_is_ended else live_url }}"
+                url: "{{ eff_clip_url if eff_is_ended else live_url }}"
+                image: "{{ image_url }}"
+                attachment:
+                  url: "{{ image_url }}"
+                push:
+                  sound: "{{ 'default' if is_first_alert else 'none' }}"
+                  interruption-level: "{{ 'time-sensitive' if is_first_alert else 'passive' }}"
+                actions:
+                  - action: URI
+                    title: "{{ eff_clip_action_title if eff_is_ended else 'Live Camera' }}"
+                    uri: "{{ eff_clip_url if eff_is_ended else live_url }}"
+                  - action: URI
+                    title: "{{ 'Live Camera' if eff_is_ended else eff_clip_action_title }}"
+                    uri: "{{ live_url if eff_is_ended else eff_clip_url }}"
+                  - action: "{{ mute_action }}"
+                    title: "Mute {{ mute_minutes | int }}m"
+                    destructive: true
+
+          # Post-review cooldown (still listens for Mute taps during the cooldown window)
+          - if:
+              - condition: template
+                value_template: "{{ eff_is_ended and (cooldown_secs | int) > 0 }}"
+            then:
+              - wait_for_trigger:
+                  - id: mute_tap
+                    trigger: event
+                    event_type: mobile_app_notification_action
+                    event_data:
+                      action: "{{ mute_action }}"
+                timeout:
+                  seconds: "{{ cooldown_secs | int }}"
+                continue_on_timeout: true
+              - variables:
+                  muted_during_run: "{{ muted_during_run or (wait.trigger is not none) }}"
+
+  # 2. Handle camera Mute (triggered directly OR tapped during settle/cooldown windows)
   - if:
       - condition: template
-        value_template: "{{ trigger.id == 'mute' or (wait is defined and wait.trigger is not none) }}"
+        value_template: "{{ trigger.id == 'mute' or (muted_during_run is defined and muted_during_run) }}"
     then:
       - action: "{{ notify_action }}"
         data:
