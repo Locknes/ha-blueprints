@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 from types import SimpleNamespace
 import unittest
 
@@ -43,6 +44,7 @@ class TestFrigateReviewBlueprint(unittest.TestCase):
 
         cls.env = NativeEnvironment()
         cls.env.filters["unique"] = lambda seq: list(dict.fromkeys(seq))
+        cls.env.filters["slugify"] = lambda val: re.sub(r"[^a-z0-9]+", "_", str(val or "").lower()).strip("_")
 
     def _eval(self, val, ctx: dict, states: dict, allow_states: bool = True):
         if isinstance(val, InputRef):
@@ -64,7 +66,15 @@ class TestFrigateReviewBlueprint(unittest.TestCase):
             return res.strip() if isinstance(res, str) else res
         return val
 
-    def _simulate(self, trigger_obj: dict, user_inputs: dict | None = None, states: dict | None = None) -> dict:
+    def _simulate(
+        self,
+        trigger_obj: dict,
+        user_inputs: dict | None = None,
+        states: dict | None = None,
+        settle_events: list[dict] | None = None,
+        gif_wait_trigger: dict | None = None,
+        cooldown_wait_trigger: dict | None = None,
+    ) -> dict:
         mock_states = {
             "camera.backyard": (
                 "recording",
@@ -128,13 +138,72 @@ class TestFrigateReviewBlueprint(unittest.TestCase):
             ctx["_rendered_test_notify"] = self._eval(test_then[1]["data"], ctx, mock_states)
         if review_cond:
             review_then = self.doc["actions"][1]["then"]
+            # Step 0: initial run variables (`muted_during_run`, `active_payload`)
+            for k, expr in review_then[0]["variables"].items():
+                ctx[k] = self._eval(expr, ctx, mock_states, allow_states=True)
+
+            # Step 1: event-driven 500ms first-alert settle loop (coalesces updates & mute taps)
             ctx["_first_alert_settle_runs"] = bool(
-                self._eval(review_then[0]["if"][0]["value_template"], ctx, mock_states)
+                self._eval(review_then[1]["if"][0]["value_template"], ctx, mock_states)
             )
-            ctx["_gif_delay_runs"] = bool(self._eval(review_then[1]["if"][0]["value_template"], ctx, mock_states))
+            if ctx["_first_alert_settle_runs"]:
+                repeat_cfg = review_then[1]["then"][0]["repeat"]
+                seq_steps = repeat_cfg["sequence"]
+                until_tpl = repeat_cfg["until"][0]["value_template"]
+                queued_settle = list(settle_events or [])
+                idx = 0
+                while True:
+                    idx += 1
+                    ctx["repeat"] = SimpleNamespace(index=idx)
+                    next_trig = queued_settle.pop(0) if queued_settle else None
+                    if next_trig and next_trig.get("id") == "review_coalesce":
+                        wft_mqtt = seq_steps[0]["wait_for_trigger"][1]
+                        wanted_cam = self._eval(wft_mqtt["payload"], ctx, mock_states, allow_states=True)
+                        got_cam = self._eval(
+                            wft_mqtt["value_template"],
+                            {"value_json": next_trig["payload_json"]},
+                            mock_states,
+                            allow_states=False,
+                        )
+                        if got_cam != wanted_cam:
+                            next_trig = None
+                    ctx["wait"] = SimpleNamespace(
+                        trigger=SimpleNamespace(**next_trig) if next_trig is not None else None
+                    )
+                    for k, expr in seq_steps[1]["variables"].items():
+                        ctx[k] = self._eval(expr, ctx, mock_states, allow_states=True)
+                    if bool(self._eval(until_tpl, ctx, mock_states, allow_states=True)):
+                        break
+
+            # Step 2: recompute effective review metadata from `active_payload`
             for k, expr in review_then[2]["variables"].items():
                 ctx[k] = self._eval(expr, ctx, mock_states, allow_states=True)
-            ctx["_rendered_notify"] = self._eval(review_then[3]["data"], ctx, mock_states)
+
+            # Step 3: event-driven 3s GIF settle (listens for `Mute` taps)
+            ctx["_gif_delay_runs"] = bool(self._eval(review_then[3]["if"][0]["value_template"], ctx, mock_states))
+            if ctx["_gif_delay_runs"]:
+                ctx["wait"] = SimpleNamespace(
+                    trigger=SimpleNamespace(**gif_wait_trigger) if gif_wait_trigger is not None else None
+                )
+                for k, expr in review_then[3]["then"][1]["variables"].items():
+                    ctx[k] = self._eval(expr, ctx, mock_states, allow_states=True)
+
+            # Step 4: send notification unless preempted by Mute
+            ctx["_notify_runs"] = bool(self._eval(review_then[4]["if"][0]["value_template"], ctx, mock_states))
+            if ctx["_notify_runs"]:
+                notify_then = review_then[4]["then"]
+                for k, expr in notify_then[0]["variables"].items():
+                    ctx[k] = self._eval(expr, ctx, mock_states, allow_states=True)
+                ctx["_rendered_notify"] = self._eval(notify_then[1]["data"], ctx, mock_states)
+                ctx["_cooldown_runs"] = bool(
+                    self._eval(notify_then[2]["if"][0]["value_template"], ctx, mock_states)
+                )
+                if ctx["_cooldown_runs"]:
+                    ctx["wait"] = SimpleNamespace(
+                        trigger=SimpleNamespace(**cooldown_wait_trigger) if cooldown_wait_trigger is not None else None
+                    )
+                    for k, expr in notify_then[2]["then"][1]["variables"].items():
+                        ctx[k] = self._eval(expr, ctx, mock_states, allow_states=True)
         ctx["_mute_runs"] = bool(self._eval(self.doc["actions"][2]["if"][0]["value_template"], ctx, mock_states))
         return ctx
 
@@ -351,6 +420,158 @@ class TestFrigateReviewBlueprint(unittest.TestCase):
         )
         self.assertTrue(mute["_cond_passed"])
         self.assertTrue(mute["_mute_runs"])
+
+    def test_uppercase_hyphenated_renamed_cameras_and_multiword_labels(self) -> None:
+        # 1. Hyphenated/uppercase Frigate camera `Front-Door` with HA entity `camera.front_door` (even without camera_name attr)
+        res_hyphen = self._simulate(
+            {
+                "id": "review",
+                "platform": "mqtt",
+                "payload_json": {
+                    "type": "new",
+                    "before": None,
+                    "after": {
+                        "id": "rev-fd1",
+                        "camera": "Front-Door",
+                        "severity": "alert",
+                        "data": {"detections": ["det-fd1"], "objects": ["cell phone"], "sub_labels": [], "zones": []},
+                    },
+                },
+            },
+            user_inputs={"camera": "camera.front_door"},
+            states={
+                "camera.front_door": ("recording", {"friendly_name": "Front Door", "client_id": "frigate"}),
+                "image.front_door_cell_phone": (
+                    "2026-11-18T16:40:00",
+                    {"entity_picture": "/api/image_proxy/image.front_door_cell_phone?token=phone123"},
+                ),
+            },
+        )
+        self.assertTrue(res_hyphen["_mqtt_matched"])
+        self.assertTrue(res_hyphen["_cond_passed"])
+        self.assertEqual(res_hyphen["cam_img_entity"], "image.front_door_cell_phone")
+        self.assertEqual(
+            res_hyphen["_rendered_notify"]["data"]["image"],
+            "/api/image_proxy/image.front_door_cell_phone?token=phone123",
+        )
+
+        # 2. Renamed HA camera entity (`camera.porch_main_view` -> Frigate `camera_name: "FrontDoor"`)
+        res_renamed = self._simulate(
+            {
+                "id": "review",
+                "platform": "mqtt",
+                "payload_json": {
+                    "type": "new",
+                    "before": None,
+                    "after": {
+                        "id": "rev-fd2",
+                        "camera": "FrontDoor",
+                        "severity": "alert",
+                        "data": {"detections": ["det-fd2"], "objects": ["person"], "sub_labels": [], "zones": []},
+                    },
+                },
+            },
+            user_inputs={"camera": "camera.porch_main_view"},
+            states={
+                "camera.porch_main_view": (
+                    "recording",
+                    {"friendly_name": "Porch Main", "camera_name": "FrontDoor", "client_id": "frigate"},
+                ),
+                "image.frontdoor_person": (
+                    "2026-11-18T16:41:00",
+                    {"entity_picture": "/api/image_proxy/image.frontdoor_person?token=porch456"},
+                ),
+            },
+        )
+        self.assertTrue(res_renamed["_cond_passed"])
+        self.assertEqual(
+            res_renamed["_rendered_notify"]["data"]["image"],
+            "/api/image_proxy/image.frontdoor_person?token=porch456",
+        )
+
+        # 3. Event for a different camera (`driveway`) is strictly rejected by `camera_matches`
+        res_other_cam = self._simulate(
+            {
+                "id": "review",
+                "platform": "mqtt",
+                "payload_json": {
+                    "type": "new",
+                    "before": None,
+                    "after": {
+                        "id": "rev-drv1",
+                        "camera": "driveway",
+                        "severity": "alert",
+                        "data": {"detections": ["det-drv1"], "objects": ["car"], "sub_labels": [], "zones": []},
+                    },
+                },
+            }
+        )
+        self.assertFalse(res_other_cam["_cond_passed"])
+
+    def test_first_alert_settle_coalesces_rapid_updates_and_end(self) -> None:
+        initial = {
+            "id": "rev-fast",
+            "camera": "backyard",
+            "severity": "alert",
+            "data": {"detections": ["1795293100.0-det1"], "objects": ["person"], "sub_labels": [], "zones": []},
+        }
+        updated_sublabel = {
+            "id": "rev-fast",
+            "camera": "backyard",
+            "severity": "alert",
+            "data": {
+                "detections": ["1795293100.0-det1", "1795293101.0-det2"],
+                "objects": ["person"],
+                "sub_labels": ["Courier"],
+                "zones": ["patio"],
+            },
+        }
+        res = self._simulate(
+            {"id": "review", "platform": "mqtt", "payload_json": {"type": "new", "before": None, "after": initial}},
+            user_inputs={"direct_clip_base_url": "https://ha.example.com"},
+            settle_events=[
+                {
+                    "id": "review_coalesce",
+                    "payload_json": {"type": "update", "before": initial, "after": updated_sublabel},
+                },
+                {
+                    "id": "review_coalesce",
+                    "payload_json": {"type": "end", "before": updated_sublabel, "after": updated_sublabel},
+                },
+            ],
+        )
+        self.assertTrue(res["_notify_runs"])
+        self.assertEqual(res["_rendered_notify"]["title"], "Person (Courier) • Backyard Cam")
+        self.assertEqual(res["_rendered_notify"]["message"], "Detected person in Patio (clip ready).")
+        self.assertEqual(
+            res["_rendered_notify"]["data"]["clickAction"],
+            "https://ha.example.com/api/frigate/frigate/notifications/1795293100.0-det1/clip.mp4",
+        )
+
+    def test_mute_tap_during_settle_or_gif_delay_preempts_notification(self) -> None:
+        state = {
+            "id": "rev-mute",
+            "camera": "backyard",
+            "severity": "alert",
+            "data": {"detections": ["det-1"], "objects": ["person"], "sub_labels": [], "zones": []},
+        }
+        # 1. Mute tapped during 500ms first-alert settle window
+        muted_settle = self._simulate(
+            {"id": "review", "platform": "mqtt", "payload_json": {"type": "new", "before": None, "after": state}},
+            settle_events=[{"id": "mute_tap"}],
+        )
+        self.assertFalse(muted_settle["_notify_runs"])
+        self.assertTrue(muted_settle["_mute_runs"])
+
+        # 2. Mute tapped during 3s animated-GIF end delay
+        muted_gif = self._simulate(
+            {"id": "review", "platform": "mqtt", "payload_json": {"type": "end", "before": state, "after": state}},
+            user_inputs={"end_animated_preview": True},
+            gif_wait_trigger={"id": "mute_tap"},
+        )
+        self.assertTrue(muted_gif["_gif_delay_runs"])
+        self.assertFalse(muted_gif["_notify_runs"])
+        self.assertTrue(muted_gif["_mute_runs"])
 
 
 if __name__ == "__main__":
